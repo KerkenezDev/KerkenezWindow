@@ -1,0 +1,23 @@
+# Rust / Cargo build artifacts (Cargo.lock is kept for reproducible binary builds)
+/target/
+**/*.rs.bk
+*.pdb
+
+# Temporary and log files
+*.tmp
+*.log
+
+# Local runtime state & personal saved workspace files
+.kerkenez_state/
+*.kwindow
+
+# Editor / IDE directories
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS metadata files
+.DS_Store
+Thumbs.db
+Desktop.ini
