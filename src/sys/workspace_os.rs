@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use windows::core::{Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, LPARAM, SHANDLE_PTR, WPARAM,
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, LPARAM,
+    SHANDLE_PTR, WPARAM,
 };
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Com::{
@@ -14,8 +15,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPEN_CREATE_OPTIONS, REG_SZ, REG_VALUE_TYPE,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPEN_CREATE_OPTIONS, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -33,11 +34,12 @@ use windows::Win32::UI::Shell::{
     SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, ILFree,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, IsWindowVisible, SendMessageTimeoutW, SMTO_ABORTIFHUNG,
-    SW_SHOWNORMAL, WM_COPYDATA,
+    FindWindowExW, FindWindowW, IsWindowVisible, PostMessageW, SendMessageTimeoutW,
+    SMTO_ABORTIFHUNG, SW_SHOWNORMAL, WM_APP, WM_COPYDATA,
 };
 
 pub const COPYDATA_OPEN_WORKSPACE: usize = 0x4B57_4F50; // "KWOP"
+pub const WM_KERKENEZ_SHOW_CONFIGURATOR: u32 = WM_APP + 62;
 
 const PROGID_NAME: &str = "KerkenezWindow.Workspace";
 const CTRL_CLASS: &str = "Kerkenez_Controller";
@@ -70,6 +72,12 @@ impl LaunchHandle {
             false
         }
     }
+}
+
+pub fn has_no_configurator_arg(args: &[OsString]) -> bool {
+    args.iter()
+        .skip(1)
+        .any(|a| a.to_string_lossy().eq_ignore_ascii_case("--noconfigurator"))
 }
 
 pub fn parse_open_workspace_arg(args: &[OsString]) -> Option<PathBuf> {
@@ -298,6 +306,116 @@ pub fn forward_open_workspace_to_running_instance(path: &Path) -> bool {
             Some(&mut res),
         );
         sent.0 != 0
+    }
+}
+
+pub fn forward_show_configurator_to_running_instance() -> bool {
+    unsafe {
+        let cls_w = to_wide_null(CTRL_CLASS);
+        let Ok(ctrl_hwnd) = FindWindowW(PCWSTR(cls_w.as_ptr()), None) else {
+            return false;
+        };
+        if ctrl_hwnd.0.is_null() {
+            return false;
+        }
+        PostMessageW(
+            Some(ctrl_hwnd),
+            WM_KERKENEZ_SHOW_CONFIGURATOR,
+            WPARAM(0),
+            LPARAM(0),
+        )
+        .is_ok()
+    }
+}
+
+const RUN_REG_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE_NAME: &str = "KerkenezWindow";
+
+fn delete_hkcu_value(subkey: &str, value_name: &str) -> bool {
+    unsafe {
+        let sub_w = to_wide_null(subkey);
+        let val_w = to_wide_null(value_name);
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub_w.as_ptr()),
+            Some(0),
+            KEY_WRITE,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return true;
+        }
+        let res = RegDeleteValueW(hkey, PCWSTR(val_w.as_ptr()));
+        let _ = RegCloseKey(hkey);
+        res.is_ok() || res == ERROR_FILE_NOT_FOUND
+    }
+}
+
+fn autostart_command_line() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    Some(format!("\"{}\" --noconfigurator", exe.to_string_lossy()))
+}
+
+fn is_run_entry_enabled_in(subkey: &str, value_name: &str) -> bool {
+    read_hkcu_sz(subkey, Some(value_name))
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+}
+
+fn set_run_entry_in(subkey: &str, value_name: &str, enabled: bool, cmd_line: &str) -> bool {
+    if enabled {
+        write_hkcu_sz(subkey, Some(value_name), cmd_line)
+    } else {
+        delete_hkcu_value(subkey, value_name)
+    }
+}
+
+fn refresh_run_entry_if_enabled_in(subkey: &str, value_name: &str, cmd_line: &str) -> bool {
+    if let Some(existing) = read_hkcu_sz(subkey, Some(value_name)) {
+        if !existing.trim().is_empty() && existing != cmd_line {
+            return write_hkcu_sz(subkey, Some(value_name), cmd_line);
+        }
+    }
+    true
+}
+
+pub fn is_start_with_windows_enabled() -> bool {
+    is_run_entry_enabled_in(RUN_REG_SUBKEY, RUN_VALUE_NAME)
+}
+
+pub fn set_start_with_windows(enabled: bool) -> bool {
+    if enabled {
+        let Some(cmd) = autostart_command_line() else {
+            return false;
+        };
+        set_run_entry_in(RUN_REG_SUBKEY, RUN_VALUE_NAME, true, &cmd)
+    } else {
+        set_run_entry_in(RUN_REG_SUBKEY, RUN_VALUE_NAME, false, "")
+    }
+}
+
+pub fn refresh_start_with_windows_path_if_enabled() {
+    if let Some(cmd) = autostart_command_line() {
+        let _ = refresh_run_entry_if_enabled_in(RUN_REG_SUBKEY, RUN_VALUE_NAME, &cmd);
+    }
+}
+
+pub fn open_folder_in_explorer(dir: &Path) -> bool {
+    let _ = std::fs::create_dir_all(dir);
+    let verb_w = to_wide_null("open");
+    let path_w = to_wide_null(&dir.to_string_lossy());
+    unsafe {
+        let res = ShellExecuteW(
+            None,
+            PCWSTR(verb_w.as_ptr()),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        (res.0 as isize) > 32
     }
 }
 
@@ -877,5 +995,58 @@ mod tests {
             OsString::from("--self-test"),
         ];
         assert_eq!(parse_open_workspace_arg(&c), None);
+    }
+
+    #[test]
+    fn has_no_configurator_arg_matches_case_insensitively() {
+        assert!(!has_no_configurator_arg(&[OsString::from("KerkenezWindow.exe")]));
+        assert!(has_no_configurator_arg(&[
+            OsString::from("KerkenezWindow.exe"),
+            OsString::from("--noconfigurator"),
+        ]));
+        assert!(has_no_configurator_arg(&[
+            OsString::from("KerkenezWindow.exe"),
+            OsString::from("--NoConfigurator"),
+        ]));
+    }
+
+    #[test]
+    fn start_with_windows_run_entry_create_retarget_and_delete() {
+        let subkey = r"Software\KerkenezWindow_RunUnitTest";
+        let val = "KerkenezWindowTest";
+        let _ = delete_hkcu_value(subkey, val);
+        assert!(!is_run_entry_enabled_in(subkey, val));
+
+        assert!(set_run_entry_in(
+            subkey,
+            val,
+            true,
+            r#""C:\Old\KerkenezWindow.exe" --noconfigurator"#
+        ));
+        assert!(is_run_entry_enabled_in(subkey, val));
+        assert_eq!(
+            read_hkcu_sz(subkey, Some(val)).as_deref(),
+            Some(r#""C:\Old\KerkenezWindow.exe" --noconfigurator"#)
+        );
+
+        assert!(refresh_run_entry_if_enabled_in(
+            subkey,
+            val,
+            r#""C:\New\KerkenezWindow.exe" --noconfigurator"#
+        ));
+        assert_eq!(
+            read_hkcu_sz(subkey, Some(val)).as_deref(),
+            Some(r#""C:\New\KerkenezWindow.exe" --noconfigurator"#)
+        );
+
+        assert!(set_run_entry_in(subkey, val, false, ""));
+        assert!(!is_run_entry_enabled_in(subkey, val));
+        assert!(set_run_entry_in(subkey, val, false, ""));
+
+        unsafe {
+            use windows::Win32::System::Registry::RegDeleteKeyW;
+            let k = to_wide_null(subkey);
+            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()));
+        }
     }
 }

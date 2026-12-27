@@ -7,6 +7,8 @@ use crate::core::layout::{templates_for_aspect, AspectClass, Divider, LayoutNode
 use crate::core::workspace::{
     PaneLaunchKind, SavedFramePlacement, SavedPane, WorkspaceConfig, WORKSPACE_SCHEMA_VERSION,
 };
+use crate::cursor::{CursorBridgeController, WM_KERKENEZ_BRIDGE_RESCUE};
+use crate::desk::{DeskManager, DeskStatus, WM_KERKENEZ_DESK_UPDATED};
 use crate::sys::drag_hook::{
     cancel_active_drag, has_active_drag, install_drag_hook, poll_active_drag, uninstall_drag_hook,
     DragPoll, DRAG_POLL_TIMER_ID, WM_KERKENEZ_CHILD_MOVESIZE_END, WM_KERKENEZ_DRAG_END,
@@ -26,8 +28,13 @@ use crate::sys::window_ops::{
 };
 use crate::sys::workspace_os::{
     capture_explorer_folder_path, capture_pane_spec, ensure_kwindow_file_association,
-    get_window_aumid, launch_saved_pane, paths_roughly_equal, show_save_workspace_dialog,
-    LaunchHandle, COPYDATA_OPEN_WORKSPACE,
+    get_window_aumid, is_start_with_windows_enabled, launch_saved_pane, open_folder_in_explorer,
+    paths_roughly_equal, set_start_with_windows, show_save_workspace_dialog, LaunchHandle,
+    COPYDATA_OPEN_WORKSPACE, WM_KERKENEZ_SHOW_CONFIGURATOR,
+};
+use crate::ui::configurator::{
+    drain_configurator_events, set_configurator_controller_hwnd, ConfiguratorEvent,
+    ConfiguratorPopup, ConfiguratorState, StatusPillKind, WM_KERKENEZ_CONFIG_EVENT,
 };
 use crate::ui::d2d::DCompContext;
 use crate::ui::group_frame::{
@@ -44,6 +51,9 @@ use crate::ui::snap_assist::{
 };
 use crate::ui::snap_bar::{
     is_snap_bar_timer, monitor_info_at_point, SnapBarController, SnapDropSelection,
+};
+use crate::ui::tray::{
+    launch_kerkenez_desk_calibrate, TrayAction, TrayIcon, TrayStatus, WM_KERKENEZ_TRAY,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -62,18 +72,25 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
-    GetWindowThreadProcessId, IsWindow, KillTimer, PostMessageW, RegisterClassExW, SetTimer,
-    SetWindowLongPtrW, ShowWindow, EVENT_OBJECT_DESTROY, EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA,
-    SW_MAXIMIZE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_COPYDATA,
-    WM_DESTROY, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ENDSESSION, WM_QUERYENDSESSION,
-    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, KillTimer, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SetTimer, SetWindowLongPtrW, ShowWindow,
+    EVENT_OBJECT_DESTROY, EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA, SW_MAXIMIZE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_COPYDATA, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ENDSESSION, WM_POWERBROADCAST,
+    WM_QUERYENDSESSION, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
 };
 
 const CTRL_CLASS: &str = "Kerkenez_Controller";
 const CLOSE_AUDIT_TIMER_ID: usize = 9203;
 const IDLE_CLEANUP_TIMER_ID: usize = 9204;
 const WORKSPACE_LAUNCH_TIMER_ID: usize = 9205;
+const DESK_RETRY_TIMER_ID: usize = 9206;
+const DESK_RETRY_INTERVAL_MS: u32 = 1000;
+const BRIDGE_GUARD_TIMER_ID: usize = 9207;
+const BRIDGE_GUARD_INTERVAL_MS: u32 = 1000;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 
 const WM_KERKENEZ_CHILD_FOREGROUND: u32 = WM_APP + 40;
 const WM_KERKENEZ_CHILD_DESTROYED: u32 = WM_APP + 41;
@@ -357,6 +374,12 @@ pub struct GroupManager {
     limit_border: Option<LimitBorderOverlay>,
     active_menu: Option<GroupMenuPopup>,
     active_layout_picker: Option<LayoutPickerPopup>,
+    active_configurator: Option<ConfiguratorPopup>,
+    last_configurator_dismissed: Option<Instant>,
+    configurator_notice: Option<String>,
+    tray: Option<TrayIcon>,
+    desk: DeskManager,
+    cursor_bridge: CursorBridgeController,
 
     groups: HashMap<u64, FusedGroup>,
     next_group_id: u64,
@@ -366,6 +389,7 @@ pub struct GroupManager {
     destroy_hook: Option<HWINEVENTHOOK>,
 
     closing_audit_active: bool,
+    shutting_down: bool,
 }
 
 impl GroupManager {
@@ -403,6 +427,7 @@ impl GroupManager {
 
             set_ui_controller_hwnd(ctrl_hwnd);
             set_assist_controller_hwnd(ctrl_hwnd);
+            set_configurator_controller_hwnd(ctrl_hwnd);
             HOOK_NOTIFY_HWND.with(|h| *h.borrow_mut() = ctrl_hwnd);
 
             let fg_hook = SetWinEventHook(
@@ -426,6 +451,30 @@ impl GroupManager {
 
             let _ = install_drag_hook(ctrl_hwnd);
 
+            let mut desk = DeskManager::new(config.cursor_bridge.desk_json_path_override.as_deref());
+            let need_desk_retry = desk.reload_from_disk();
+            desk.start_watcher(ctrl_hwnd);
+            let mut cursor_bridge = CursorBridgeController::new(ctrl_hwnd, &config.cursor_bridge);
+            cursor_bridge.update_snapshot(desk.active_snapshot());
+            let tray = if config.show_tray_icon {
+                Some(TrayIcon::new(
+                    ctrl_hwnd,
+                    TrayStatus {
+                        bridge_enabled: config.cursor_bridge.enabled,
+                        paused_fullscreen: cursor_bridge.is_paused_fullscreen(),
+                        profile_label: desk.tray_profile_label(),
+                    },
+                ))
+            } else {
+                None
+            };
+            if need_desk_retry {
+                let _ = SetTimer(Some(ctrl_hwnd), DESK_RETRY_TIMER_ID, DESK_RETRY_INTERVAL_MS, None);
+            }
+            if cursor_bridge.wants_guard_timer() {
+                let _ = SetTimer(Some(ctrl_hwnd), BRIDGE_GUARD_TIMER_ID, BRIDGE_GUARD_INTERVAL_MS, None);
+            }
+
             let mut mgr = Box::new(Self {
                 ctrl_hwnd,
                 ctx: None,
@@ -436,12 +485,19 @@ impl GroupManager {
                 limit_border: None,
                 active_menu: None,
                 active_layout_picker: None,
+                active_configurator: None,
+                last_configurator_dismissed: None,
+                configurator_notice: None,
+                tray,
+                desk,
+                cursor_bridge,
                 groups: HashMap::new(),
                 next_group_id: 1,
                 pending_launches: Vec::new(),
                 fg_hook: if fg_hook.is_invalid() { None } else { Some(fg_hook) },
                 destroy_hook: if destroy_hook.is_invalid() { None } else { Some(destroy_hook) },
                 closing_audit_active: false,
+                shutting_down: false,
             });
 
             SetWindowLongPtrW(
@@ -542,6 +598,15 @@ impl GroupManager {
     }
 
     pub fn shutdown(&mut self) {
+        if self.shutting_down {
+            return;
+        }
+        self.shutting_down = true;
+        if let Some(mut t) = self.tray.take() {
+            t.remove();
+        }
+        self.cursor_bridge.stop();
+        self.desk.shutdown();
         uninstall_drag_hook();
         unsafe {
             if let Some(h) = self.fg_hook.take() {
@@ -553,6 +618,8 @@ impl GroupManager {
             let _ = KillTimer(Some(self.ctrl_hwnd), CLOSE_AUDIT_TIMER_ID);
             let _ = KillTimer(Some(self.ctrl_hwnd), IDLE_CLEANUP_TIMER_ID);
             let _ = KillTimer(Some(self.ctrl_hwnd), WORKSPACE_LAUNCH_TIMER_ID);
+            let _ = KillTimer(Some(self.ctrl_hwnd), DESK_RETRY_TIMER_ID);
+            let _ = KillTimer(Some(self.ctrl_hwnd), BRIDGE_GUARD_TIMER_ID);
         }
         self.pending_launches.clear();
         if let Some(mut lb) = self.limit_border.take() {
@@ -563,6 +630,7 @@ impl GroupManager {
         }
         self.active_menu = None;
         self.active_layout_picker = None;
+        self.active_configurator = None;
         self.unfuse_all();
         self.taskbar = None;
         if let Some(ref c) = self.ctx {
@@ -597,6 +665,11 @@ impl GroupManager {
         }
         if let Some(ref lp) = self.active_layout_picker {
             if lp.hwnd() == hwnd {
+                return true;
+            }
+        }
+        if let Some(ref cfg) = self.active_configurator {
+            if cfg.hwnd() == hwnd {
                 return true;
             }
         }
@@ -2218,11 +2291,391 @@ impl GroupManager {
         }
     }
 
+    fn set_desk_retry_timer(&self, armed: bool) {
+        unsafe {
+            if armed {
+                let _ = SetTimer(
+                    Some(self.ctrl_hwnd),
+                    DESK_RETRY_TIMER_ID,
+                    DESK_RETRY_INTERVAL_MS,
+                    None,
+                );
+            } else {
+                let _ = KillTimer(Some(self.ctrl_hwnd), DESK_RETRY_TIMER_ID);
+            }
+        }
+    }
+
+    fn set_bridge_guard_timer(&self, armed: bool) {
+        unsafe {
+            if armed {
+                let _ = SetTimer(
+                    Some(self.ctrl_hwnd),
+                    BRIDGE_GUARD_TIMER_ID,
+                    BRIDGE_GUARD_INTERVAL_MS,
+                    None,
+                );
+            } else {
+                let _ = KillTimer(Some(self.ctrl_hwnd), BRIDGE_GUARD_TIMER_ID);
+            }
+        }
+    }
+
+    fn sync_tray_visibility(&mut self) {
+        if self.config.show_tray_icon {
+            if self.tray.is_none() {
+                let status = TrayStatus {
+                    bridge_enabled: self.config.cursor_bridge.enabled,
+                    paused_fullscreen: self.cursor_bridge.is_paused_fullscreen(),
+                    profile_label: self.desk.tray_profile_label(),
+                };
+                self.tray = Some(TrayIcon::new(self.ctrl_hwnd, status));
+            } else {
+                self.refresh_tray_status();
+            }
+        } else if let Some(mut tray) = self.tray.take() {
+            tray.remove();
+        }
+    }
+
+    fn refresh_tray_status(&mut self) {
+        let status = TrayStatus {
+            bridge_enabled: self.config.cursor_bridge.enabled,
+            paused_fullscreen: self.cursor_bridge.is_paused_fullscreen(),
+            profile_label: self.desk.tray_profile_label(),
+        };
+        if let Some(ref mut tray) = self.tray {
+            tray.update_status(status);
+        }
+    }
+
+    fn build_configurator_state(&self) -> ConfiguratorState {
+        let cb = &self.config.cursor_bridge;
+        let (status_kind, status_text, show_inline_calibrate) = if !cb.enabled {
+            (StatusPillKind::Off, "Off".to_string(), false)
+        } else {
+            match self.desk.status() {
+                DeskStatus::Missing(_) => (
+                    StatusPillKind::Missing,
+                    "No desk.v1.json found".to_string(),
+                    true,
+                ),
+                DeskStatus::InvalidSchema(_) | DeskStatus::ParseError(_) => (
+                    StatusPillKind::Missing,
+                    "Invalid desk.v1.json".to_string(),
+                    true,
+                ),
+                DeskStatus::UnmatchedTopology {
+                    matched_count,
+                    total_profile_count,
+                    ..
+                } => (
+                    StatusPillKind::Mismatch,
+                    format!("Topology mismatch ({matched_count}/{total_profile_count} matched)"),
+                    true,
+                ),
+                DeskStatus::Ready(snap) => {
+                    if self.cursor_bridge.is_paused_fullscreen() {
+                        (
+                            StatusPillKind::Paused,
+                            "Paused \u{00B7} Fullscreen app".to_string(),
+                            false,
+                        )
+                    } else {
+                        let total = snap.total_live_displays.max(snap.matched_displays.len());
+                        (
+                            StatusPillKind::Active,
+                            format!(
+                                "Active \u{00B7} {} ({}/{} displays)",
+                                snap.profile_name,
+                                snap.matched_displays.len(),
+                                total
+                            ),
+                            false,
+                        )
+                    }
+                }
+            }
+        };
+
+        ConfiguratorState {
+            status_kind,
+            status_text,
+            show_inline_calibrate,
+            bridge_enabled: cb.enabled,
+            max_edge_gap_mm: cb.max_edge_gap_mm,
+            raycast_fallback: cb.raycast_fallback,
+            raycast_max_angle_deg: cb.raycast_max_angle_deg,
+            corner_deadzone_px: cb.corner_deadzone_px,
+            pause_in_fullscreen: cb.pause_in_fullscreen,
+            bridge_while_dragging: cb.bridge_while_dragging,
+            start_with_windows: is_start_with_windows_enabled(),
+            show_tray_icon: self.config.show_tray_icon,
+            status_notice: self.configurator_notice.clone(),
+        }
+    }
+
+    fn refresh_open_configurator(&mut self) {
+        if self.active_configurator.is_some() {
+            let state = self.build_configurator_state();
+            if let Some(ref mut popup) = self.active_configurator {
+                popup.update_state(state);
+            }
+        }
+    }
+
+    fn close_configurator(&mut self) {
+        if self.active_configurator.take().is_some() {
+            self.last_configurator_dismissed = Some(Instant::now());
+            self.configurator_notice = None;
+            if let Some(ref c) = self.ctx {
+                c.trim();
+            }
+            if self.groups.is_empty() {
+                self.schedule_idle_cleanup();
+            }
+        }
+    }
+
+    fn open_or_focus_configurator(&mut self) {
+        if let Some(ref popup) = self.active_configurator {
+            popup.focus();
+            return;
+        }
+        let Some(ctx) = self.ensure_ctx() else {
+            return;
+        };
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let state = self.build_configurator_state();
+        match ConfiguratorPopup::show(ctx, pt, self.theme, state) {
+            Ok(popup) => {
+                self.active_configurator = Some(popup);
+            }
+            Err(e) => {
+                log_runtime_error("ConfiguratorPopup::show", &e);
+            }
+        }
+    }
+
+    fn toggle_configurator(&mut self) {
+        if self.active_configurator.is_some() {
+            self.close_configurator();
+            return;
+        }
+        if let Some(dismissed_at) = self.last_configurator_dismissed {
+            if dismissed_at.elapsed() < Duration::from_millis(250) {
+                return;
+            }
+        }
+        self.open_or_focus_configurator();
+    }
+
+    pub fn show_configurator_on_startup(&mut self) {
+        self.open_or_focus_configurator();
+    }
+
+    fn on_show_configurator(&mut self) {
+        self.open_or_focus_configurator();
+    }
+
+    fn sync_bridge_to_desk(&mut self) {
+        self.cursor_bridge.update_snapshot(self.desk.active_snapshot());
+        self.set_bridge_guard_timer(self.cursor_bridge.wants_guard_timer());
+        self.refresh_tray_status();
+        self.refresh_open_configurator();
+    }
+
+    fn on_desk_updated(&mut self) {
+        let need_retry = self.desk.reload_from_disk();
+        self.set_desk_retry_timer(need_retry);
+        self.sync_bridge_to_desk();
+    }
+
+    fn on_display_topology_changed(&mut self) {
+        let need_retry = self.desk.rematch_live_displays(true);
+        self.set_desk_retry_timer(need_retry);
+        self.sync_bridge_to_desk();
+    }
+
+    fn on_desk_retry_timer(&mut self) {
+        let still_armed = self.desk.run_enum_retry_step();
+        self.set_desk_retry_timer(still_armed);
+        self.sync_bridge_to_desk();
+    }
+
+    fn on_bridge_foreground_check(&mut self) {
+        if self.cursor_bridge.on_foreground_changed() {
+            self.refresh_tray_status();
+            self.refresh_open_configurator();
+        }
+    }
+
+    fn on_bridge_rescue_hotkey(&mut self) {
+        self.cursor_bridge.on_rescue_hotkey_triggered();
+        self.config.cursor_bridge.enabled = false;
+        if let Err(err) = self.config.save() {
+            log_runtime_msg("config", &format!("Failed to save config.json: {err}"));
+        }
+        self.set_bridge_guard_timer(false);
+        self.refresh_tray_status();
+        self.refresh_open_configurator();
+        log_runtime_msg(
+            "cursor_bridge",
+            "Emergency rescue hotkey (Ctrl+Alt+Shift+M) disabled 3D Cursor Bridge.",
+        );
+    }
+
+    fn persist_bridge_config(&mut self) {
+        if let Err(err) = self.config.save() {
+            log_runtime_msg("config", &format!("Failed to save config.json: {err}"));
+        }
+        self.cursor_bridge.update_config(&self.config.cursor_bridge);
+        self.set_bridge_guard_timer(self.cursor_bridge.wants_guard_timer());
+        self.refresh_tray_status();
+        self.refresh_open_configurator();
+    }
+
+    fn try_launch_calibrate(&mut self) {
+        let override_path = self.config.cursor_bridge.kerkenez_desk_exe_override.as_deref();
+        if launch_kerkenez_desk_calibrate(override_path) {
+            self.configurator_notice = None;
+        } else {
+            log_runtime_msg(
+                "tray",
+                "Unable to locate or launch KerkenezDesk.exe --mode photo.",
+            );
+            self.configurator_notice = Some("KerkenezDesk.exe not found".to_string());
+        }
+        self.refresh_open_configurator();
+    }
+
+    fn process_configurator_events(&mut self) {
+        for ev in drain_configurator_events() {
+            match ev {
+                ConfiguratorEvent::Closed => {
+                    self.close_configurator();
+                }
+                ConfiguratorEvent::ToggleBridge => {
+                    self.config.cursor_bridge.enabled = !self.config.cursor_bridge.enabled;
+                    self.persist_bridge_config();
+                }
+                ConfiguratorEvent::AdjustMaxEdgeGapMm(delta) => {
+                    let next = (self.config.cursor_bridge.max_edge_gap_mm + delta).clamp(10.0, 250.0);
+                    self.config.cursor_bridge.max_edge_gap_mm = next;
+                    self.persist_bridge_config();
+                }
+                ConfiguratorEvent::ToggleRaycastFallback => {
+                    self.config.cursor_bridge.raycast_fallback =
+                        !self.config.cursor_bridge.raycast_fallback;
+                    self.persist_bridge_config();
+                }
+                ConfiguratorEvent::AdjustRaycastMaxAngleDeg(delta) => {
+                    let next =
+                        (self.config.cursor_bridge.raycast_max_angle_deg + delta).clamp(10.0, 60.0);
+                    self.config.cursor_bridge.raycast_max_angle_deg = next;
+                    self.persist_bridge_config();
+                }
+                ConfiguratorEvent::AdjustCornerDeadzonePx(delta) => {
+                    let next =
+                        (self.config.cursor_bridge.corner_deadzone_px + delta).clamp(0, 80);
+                    self.config.cursor_bridge.corner_deadzone_px = next;
+                    self.persist_bridge_config();
+                }
+                ConfiguratorEvent::TogglePauseInFullscreen => {
+                    self.config.cursor_bridge.pause_in_fullscreen =
+                        !self.config.cursor_bridge.pause_in_fullscreen;
+                    self.persist_bridge_config();
+                }
+                ConfiguratorEvent::ToggleBridgeWhileDragging => {
+                    self.config.cursor_bridge.bridge_while_dragging =
+                        !self.config.cursor_bridge.bridge_while_dragging;
+                    self.persist_bridge_config();
+                }
+                ConfiguratorEvent::ToggleStartWithWindows => {
+                    let next = !is_start_with_windows_enabled();
+                    if !set_start_with_windows(next) {
+                        self.configurator_notice =
+                            Some("Failed to update startup entry".to_string());
+                    } else {
+                        self.configurator_notice = None;
+                    }
+                    self.refresh_open_configurator();
+                }
+                ConfiguratorEvent::ToggleShowTrayIcon => {
+                    self.config.show_tray_icon = !self.config.show_tray_icon;
+                    if let Err(err) = self.config.save() {
+                        log_runtime_msg("config", &format!("Failed to save config.json: {err}"));
+                    }
+                    self.sync_tray_visibility();
+                    self.refresh_open_configurator();
+                }
+                ConfiguratorEvent::ReloadDeskProfile => {
+                    self.configurator_notice = None;
+                    self.on_reload_desk_profile();
+                }
+                ConfiguratorEvent::CalibrateInKerkenezDesk => {
+                    self.try_launch_calibrate();
+                }
+                ConfiguratorEvent::OpenDeskFolder => {
+                    if let Some(parent) = self.desk.desk_path().parent() {
+                        let p = parent.to_path_buf();
+                        let _ = open_folder_in_explorer(&p);
+                    }
+                }
+                ConfiguratorEvent::ExitApp => unsafe {
+                    let _ = PostMessageW(Some(self.ctrl_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                },
+            }
+        }
+    }
+
+    fn on_reload_desk_profile(&mut self) {
+        self.config = AppConfig::load();
+        self.sync_tray_visibility();
+        self.desk.update_override_path(
+            self.config.cursor_bridge.desk_json_path_override.as_deref(),
+            self.ctrl_hwnd,
+        );
+        self.cursor_bridge.update_config(&self.config.cursor_bridge);
+        self.on_desk_updated();
+    }
+
+    fn handle_tray_action(&mut self, action: TrayAction) {
+        match action {
+            TrayAction::ToggleBridge => {
+                self.config.cursor_bridge.enabled = !self.config.cursor_bridge.enabled;
+                self.persist_bridge_config();
+            }
+            TrayAction::ToggleConfigurator => {
+                self.toggle_configurator();
+            }
+            TrayAction::OpenConfigurator => {
+                self.open_or_focus_configurator();
+            }
+            TrayAction::ReloadDeskProfile => {
+                self.configurator_notice = None;
+                self.on_reload_desk_profile();
+            }
+            TrayAction::CalibrateInKerkenezDesk => {
+                self.try_launch_calibrate();
+            }
+            TrayAction::Exit => unsafe {
+                let _ = PostMessageW(Some(self.ctrl_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            },
+        }
+    }
+
     fn on_theme_changed(&mut self) {
         self.theme = read_system_theme();
         let theme = self.theme;
         if let Some(ref mut sb) = self.snap_bar {
             sb.set_theme(theme);
+        }
+        if let Some(ref mut cfg) = self.active_configurator {
+            cfg.set_theme(theme);
         }
         for g in self.groups.values_mut() {
             g.frame.set_theme(theme);
@@ -2288,6 +2741,10 @@ unsafe extern "system" fn ctrl_wnd_proc(
                 mgr.run_idle_cleanup();
             } else if tid == WORKSPACE_LAUNCH_TIMER_ID {
                 mgr.poll_pending_workspace_launches();
+            } else if tid == DESK_RETRY_TIMER_ID {
+                mgr.on_desk_retry_timer();
+            } else if tid == BRIDGE_GUARD_TIMER_ID {
+                mgr.on_bridge_foreground_check();
             } else if tid == LIMIT_BORDER_TIMER_ID {
                 let done = mgr
                     .limit_border
@@ -2391,6 +2848,7 @@ unsafe extern "system" fn ctrl_wnd_proc(
                 } else {
                     mgr.refresh_all_empty_slots();
                 }
+                mgr.on_bridge_foreground_check();
             }
             LRESULT(0)
         }
@@ -2442,8 +2900,48 @@ unsafe extern "system" fn ctrl_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_KERKENEZ_TRAY => {
+            let action = mgr
+                .tray
+                .as_mut()
+                .and_then(|t| t.handle_tray_message(wparam, lparam));
+            if let Some(action) = action {
+                mgr.handle_tray_action(action);
+            }
+            LRESULT(0)
+        }
+        WM_KERKENEZ_SHOW_CONFIGURATOR => {
+            mgr.on_show_configurator();
+            LRESULT(0)
+        }
+        WM_KERKENEZ_CONFIG_EVENT => {
+            mgr.process_configurator_events();
+            LRESULT(0)
+        }
+        WM_KERKENEZ_DESK_UPDATED => {
+            mgr.on_desk_updated();
+            LRESULT(0)
+        }
+        WM_KERKENEZ_BRIDGE_RESCUE => {
+            mgr.on_bridge_rescue_hotkey();
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            mgr.on_display_topology_changed();
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            if matches!(wparam.0, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) {
+                mgr.on_display_topology_changed();
+            }
+            LRESULT(1)
+        }
         WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
             mgr.on_theme_changed();
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
         WM_QUERYENDSESSION => LRESULT(1),
@@ -2456,8 +2954,22 @@ unsafe extern "system" fn ctrl_wnd_proc(
         WM_DESTROY => {
             mgr.shutdown();
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            PostQuitMessage(0);
             LRESULT(0)
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => {
+            if msg != 0
+                && mgr
+                    .tray
+                    .as_ref()
+                    .is_some_and(|t| t.taskbar_created_msg() == msg)
+            {
+                if let Some(ref mut t) = mgr.tray {
+                    t.handle_taskbar_created();
+                }
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
     }
 }

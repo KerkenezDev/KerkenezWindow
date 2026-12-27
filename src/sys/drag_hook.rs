@@ -1,5 +1,6 @@
 use crate::sys::elevation::{is_eligible_top_level_window, is_window_accessible};
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
@@ -36,12 +37,19 @@ struct DragHookState {
     active_drag: Option<ActiveDrag>,
 }
 
+static ACTIVE_DRAG_ATOMIC: AtomicBool = AtomicBool::new(false);
+
 thread_local! {
     static STATE: RefCell<DragHookState> = RefCell::new(DragHookState {
         hook: None,
         notify_hwnd: HWND::default(),
         active_drag: None,
     });
+}
+
+/// Lock-free cross-thread query used by the `WH_MOUSE_LL` cursor bridge thread.
+pub fn is_window_drag_active() -> bool {
+    ACTIVE_DRAG_ATOMIC.load(Ordering::Relaxed)
 }
 
 unsafe fn primary_mouse_button_down() -> bool {
@@ -162,6 +170,7 @@ unsafe extern "system" fn win_event_proc(
                     initial_rect: rc,
                     confirmed_move,
                 });
+                ACTIVE_DRAG_ATOMIC.store(true, Ordering::Relaxed);
                 if !st.notify_hwnd.0.is_null() {
                     let _ = SetTimer(Some(st.notify_hwnd), DRAG_POLL_TIMER_ID, 16, None);
                 }
@@ -171,6 +180,7 @@ unsafe extern "system" fn win_event_proc(
             let ended = STATE.with(|s| {
                 let mut st = s.borrow_mut();
                 let drag = st.active_drag.take();
+                ACTIVE_DRAG_ATOMIC.store(false, Ordering::Relaxed);
                 if !st.notify_hwnd.0.is_null() {
                     let _ = KillTimer(Some(st.notify_hwnd), DRAG_POLL_TIMER_ID);
                     if let Some(d) = drag {
@@ -239,6 +249,7 @@ pub fn uninstall_drag_hook() {
             }
         }
         st.active_drag = None;
+        ACTIVE_DRAG_ATOMIC.store(false, Ordering::Relaxed);
     });
 }
 
@@ -249,6 +260,7 @@ pub fn poll_active_drag() -> DragPoll {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         let Some(mut drag) = st.active_drag else {
+            ACTIVE_DRAG_ATOMIC.store(false, Ordering::Relaxed);
             if !st.notify_hwnd.0.is_null() {
                 unsafe {
                     let _ = KillTimer(Some(st.notify_hwnd), DRAG_POLL_TIMER_ID);
@@ -260,6 +272,7 @@ pub fn poll_active_drag() -> DragPoll {
             // Safety net: if primary button was released and MOVESIZEEND was missed, terminate cleanly.
             if !primary_mouse_button_down() {
                 st.active_drag = None;
+                ACTIVE_DRAG_ATOMIC.store(false, Ordering::Relaxed);
                 if !st.notify_hwnd.0.is_null() {
                     let _ = KillTimer(Some(st.notify_hwnd), DRAG_POLL_TIMER_ID);
                     let _ = PostMessageW(
@@ -276,6 +289,7 @@ pub fn poll_active_drag() -> DragPoll {
                 if GetWindowRect(drag.hwnd, &mut rc).is_ok() {
                     if is_anchored_edge_resize(drag.initial_rect, rc) {
                         st.active_drag = None;
+                        ACTIVE_DRAG_ATOMIC.store(false, Ordering::Relaxed);
                         if !st.notify_hwnd.0.is_null() {
                             let _ = KillTimer(Some(st.notify_hwnd), DRAG_POLL_TIMER_ID);
                             let _ = PostMessageW(
@@ -311,6 +325,7 @@ pub fn cancel_active_drag() {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.active_drag = None;
+        ACTIVE_DRAG_ATOMIC.store(false, Ordering::Relaxed);
         if !st.notify_hwnd.0.is_null() {
             unsafe {
                 let _ = KillTimer(Some(st.notify_hwnd), DRAG_POLL_TIMER_ID);
