@@ -26,7 +26,8 @@ KerkenezWindow lets you combine independent application windows into a single un
   - Launching `KerkenezWindow.exe` directly (or left-clicking the tray icon, or right-click → **Configure...**) opens a compact theme-aware DirectComposition popup (`320 px` DIP) anchored to the active monitor work area:
     - Live **Desk Profile status card** with a subtle **`Quit`** button and inline **Calibrate in KerkenezDesk** link when missing or mismatched.
     - Primary **3D Cursor Bridge** toggle switch.
-    - Focused controls: **Edge gap tolerance** (`− / +` + wheel, `10–250 mm`), **Air gap jump** (`− / +` + wheel, `10–60°` + toggle), **Corner deadzone** (`− / +` + wheel, `0–80 px`), **Pause in fullscreen apps**, **Allow while dragging windows**, **Start with Windows** (`HKCU\...\Run` launched silently with `--noconfigurator`, auto-retargeted if the exe moves), and **Show system tray icon**.
+    - Focused controls: **Edge gap tolerance** (`− / +` + wheel, `10–250 mm`), **Air gap jump** (`− / +` + wheel, `10–60°` + toggle), **Corner deadzone** (`− / +` + wheel, `0–80 px`), **Pause in fullscreen apps**, **Allow while dragging windows**, **Start with Windows** (`HKCU\...\Run` launched silently with `--noconfigurator`, auto-retargeted if the exe moves), **Show system tray icon**, and **Add Start Menu & Desktop Shortcuts**.
+    - Automatically registers and auto-heals Windows integration on launch: `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\KerkenezWindow`, per-user `.kwindow` file association, `HKCU\...\Run` startup path (when enabled), and existing Start Menu (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Kerkenez\Kerkenez Window.lnk`) / Desktop shortcuts (never recreating shortcuts you deleted).
     - Footer actions: **Reload**, **Calibrate...**, **Desk Folder**, plus the emergency keyboard kill-switch hint (**`Rescue: Ctrl+Alt+Shift+M`**).
   - Settings persist atomically to `%LOCALAPPDATA%\KerkenezWindow\config.json` (`<name>.<pid>.tmp` → `sync_all()` → rename).
 - **3D Cursor Bridge (`KerkenezDesk` `desk.v1.json` Integration)**
@@ -92,6 +93,11 @@ Launch `KerkenezWindow.exe` to run the background tray app, drag-to-fuse listene
 
 # Run non-interactive initialization & round-trip self-test
 .\target\release\KerkenezWindow.exe --self-test
+
+# Remove shortcuts, startup entry, .kwindow association, and Uninstall registry entry
+# (keeps settings, saved workspaces, and the executable)
+.\target\release\KerkenezWindow.exe --uninstall
+.\target\release\KerkenezWindow.exe --uninstall --quiet
 ```
 
 *(Internal mode: `--watchdog <pid>` is spawned automatically by the host process to restore fused windows on unexpected exit.)*

@@ -15,8 +15,9 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPEN_CREATE_OPTIONS, REG_SZ, REG_VALUE_TYPE,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPEN_CREATE_OPTIONS, REG_SZ,
+    REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -34,8 +35,8 @@ use windows::Win32::UI::Shell::{
     SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, ILFree,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, IsWindowVisible, PostMessageW, SendMessageTimeoutW,
-    SMTO_ABORTIFHUNG, SW_SHOWNORMAL, WM_APP, WM_COPYDATA,
+    FindWindowExW, FindWindowW, IsWindow, IsWindowVisible, PostMessageW, SendMessageTimeoutW,
+    SMTO_ABORTIFHUNG, SW_SHOWNORMAL, WM_APP, WM_CLOSE, WM_COPYDATA,
 };
 
 pub const COPYDATA_OPEN_WORKSPACE: usize = 0x4B57_4F50; // "KWOP"
@@ -105,7 +106,7 @@ pub fn parse_open_workspace_arg(args: &[OsString]) -> Option<PathBuf> {
     None
 }
 
-fn to_wide_null(s: &str) -> Vec<u16> {
+pub(crate) fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
@@ -118,7 +119,7 @@ fn to_reg_sz_bytes(s: &str) -> Vec<u8> {
     bytes
 }
 
-fn read_hkcu_sz(subkey: &str, value_name: Option<&str>) -> Option<String> {
+pub(crate) fn read_hkcu_sz(subkey: &str, value_name: Option<&str>) -> Option<String> {
     unsafe {
         let sub_w = to_wide_null(subkey);
         let val_w = value_name.map(to_wide_null);
@@ -167,7 +168,7 @@ fn read_hkcu_sz(subkey: &str, value_name: Option<&str>) -> Option<String> {
     }
 }
 
-fn write_hkcu_sz(subkey: &str, value_name: Option<&str>, data: &str) -> bool {
+pub(crate) fn write_hkcu_sz(subkey: &str, value_name: Option<&str>, data: &str) -> bool {
     unsafe {
         let sub_w = to_wide_null(subkey);
         let val_w = value_name.map(to_wide_null);
@@ -328,10 +329,62 @@ pub fn forward_show_configurator_to_running_instance() -> bool {
     }
 }
 
-const RUN_REG_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_VALUE_NAME: &str = "KerkenezWindow";
+pub(crate) const RUN_REG_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+pub(crate) const RUN_VALUE_NAME: &str = "KerkenezWindow";
 
-fn delete_hkcu_value(subkey: &str, value_name: &str) -> bool {
+pub fn remove_kwindow_file_association() -> bool {
+    let mut deleted_any = false;
+    let mut all_ok = true;
+
+    unsafe {
+        if read_hkcu_sz(r"Software\Classes\.kwindow", None).as_deref() == Some(PROGID_NAME) {
+            let ext_w = to_wide_null(r"Software\Classes\.kwindow");
+            let res = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(ext_w.as_ptr()));
+            if res.is_ok() {
+                deleted_any = true;
+            } else if res != ERROR_FILE_NOT_FOUND {
+                all_ok = false;
+            }
+        }
+
+        let progid_subkey = format!(r"Software\Classes\{PROGID_NAME}");
+        let progid_w = to_wide_null(&progid_subkey);
+        let res = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(progid_w.as_ptr()));
+        if res.is_ok() {
+            deleted_any = true;
+        } else if res != ERROR_FILE_NOT_FOUND {
+            all_ok = false;
+        }
+
+        if deleted_any {
+            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+        }
+    }
+
+    all_ok
+}
+
+pub fn request_running_instance_exit() -> bool {
+    unsafe {
+        let cls_w = to_wide_null(CTRL_CLASS);
+        let Ok(ctrl_hwnd) = FindWindowW(PCWSTR(cls_w.as_ptr()), None) else {
+            return true;
+        };
+        if ctrl_hwnd.0.is_null() {
+            return true;
+        }
+        let _ = PostMessageW(Some(ctrl_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        for _ in 0..30 {
+            if !IsWindow(Some(ctrl_hwnd)).as_bool() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        !IsWindow(Some(ctrl_hwnd)).as_bool()
+    }
+}
+
+pub(crate) fn delete_hkcu_value(subkey: &str, value_name: &str) -> bool {
     unsafe {
         let sub_w = to_wide_null(subkey);
         let val_w = to_wide_null(value_name);

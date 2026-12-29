@@ -16,15 +16,17 @@ use crate::desk::math::{DisplayEdge, Vec2};
 use crate::desk::transition::{self_test_transitions, TransitionParams};
 use crate::desk::{enumerate_live_displays, DeskManager, DeskStatus};
 use crate::group::manager::GroupManager;
+use crate::sys::app_integration::{
+    heal_all_install_locations_on_launch, parse_uninstall_args, run_uninstall_command,
+};
 use crate::sys::elevation::enumerate_eligible_windows;
 use crate::sys::recovery::{
     restore_journal_if_orphaned, restore_journal_unconditional, run_watchdog_mode, spawn_watchdog,
 };
 use crate::sys::theme::read_system_theme;
 use crate::sys::workspace_os::{
-    ensure_kwindow_file_association, forward_open_workspace_to_running_instance,
-    forward_show_configurator_to_running_instance, has_no_configurator_arg,
-    parse_open_workspace_arg, refresh_start_with_windows_path_if_enabled,
+    forward_open_workspace_to_running_instance, forward_show_configurator_to_running_instance,
+    has_no_configurator_arg, parse_open_workspace_arg,
 };
 use crate::ui::configurator::ConfiguratorPopup;
 use crate::ui::d2d::DCompContext;
@@ -366,6 +368,10 @@ fn main() {
     }
 
     let args_os: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(quiet) = parse_uninstall_args(&args_os) {
+        let code = run_uninstall_command(quiet);
+        std::process::exit(code);
+    }
     let open_path = parse_open_workspace_arg(&args_os);
     let no_configurator = has_no_configurator_arg(&args_os);
 
@@ -398,8 +404,7 @@ fn main() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
-    ensure_kwindow_file_association();
-    refresh_start_with_windows_path_if_enabled();
+    heal_all_install_locations_on_launch();
 
     // Restore any windows left behind by an unclean crash of a previous instance
     restore_journal_if_orphaned();

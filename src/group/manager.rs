@@ -26,6 +26,7 @@ use crate::sys::window_ops::{
     get_extended_frame_insets, hide_panes_for_minimize, is_restacking,
     query_window_min_visible_size, reposition_panes, restack_group_zorder, show_panes_on_restore,
 };
+use crate::sys::app_integration::{add_start_menu_and_desktop_shortcuts, shortcuts_status};
 use crate::sys::workspace_os::{
     capture_explorer_folder_path, capture_pane_spec, ensure_kwindow_file_association,
     get_window_aumid, is_start_with_windows_enabled, launch_saved_pane, open_folder_in_explorer,
@@ -2411,6 +2412,7 @@ impl GroupManager {
             bridge_while_dragging: cb.bridge_while_dragging,
             start_with_windows: is_start_with_windows_enabled(),
             show_tray_icon: self.config.show_tray_icon,
+            shortcuts_added: shortcuts_status().both_exist(),
             status_notice: self.configurator_notice.clone(),
         }
     }
@@ -2610,6 +2612,17 @@ impl GroupManager {
                         log_runtime_msg("config", &format!("Failed to save config.json: {err}"));
                     }
                     self.sync_tray_visibility();
+                    self.refresh_open_configurator();
+                }
+                ConfiguratorEvent::AddShortcuts => {
+                    let report = add_start_menu_and_desktop_shortcuts();
+                    self.configurator_notice = if report.all_ok() && report.already_existed {
+                        Some("Start Menu & Desktop shortcuts verified".to_string())
+                    } else if report.all_ok() {
+                        Some("Start Menu & Desktop shortcuts added".to_string())
+                    } else {
+                        Some("Failed to add Start Menu or Desktop shortcut".to_string())
+                    };
                     self.refresh_open_configurator();
                 }
                 ConfiguratorEvent::ReloadDeskProfile => {

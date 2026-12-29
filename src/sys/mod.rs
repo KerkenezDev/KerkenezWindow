@@ -1,3 +1,4 @@
+pub mod app_integration;
 pub mod drag_hook;
 pub mod elevation;
 pub mod recovery;

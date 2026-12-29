@@ -53,6 +53,7 @@ pub struct ConfiguratorState {
     pub bridge_while_dragging: bool,
     pub start_with_windows: bool,
     pub show_tray_icon: bool,
+    pub shortcuts_added: bool,
     pub status_notice: Option<String>,
 }
 
@@ -68,6 +69,7 @@ pub enum ConfiguratorEvent {
     ToggleBridgeWhileDragging,
     ToggleStartWithWindows,
     ToggleShowTrayIcon,
+    AddShortcuts,
     ReloadDeskProfile,
     CalibrateInKerkenezDesk,
     OpenDeskFolder,
@@ -93,6 +95,7 @@ pub enum HitTarget {
     DragToggle,
     StartupToggle,
     ShowTrayToggle,
+    AddShortcutsButton,
     FooterReload,
     FooterCalibrate,
     FooterDeskFolder,
@@ -189,6 +192,7 @@ struct PopupLayout {
     startup_switch: DipRect,
     tray_row: DipRect,
     tray_switch: DipRect,
+    shortcuts_btn: DipRect,
     notice_rect: Option<DipRect>,
     footer_reload: DipRect,
     footer_calibrate: DipRect,
@@ -318,7 +322,15 @@ fn compute_layout(state: &ConfiguratorState) -> PopupLayout {
     y += row_h + 2.0;
 
     let (tray_row, tray_switch) = toggle_row(y);
-    y += row_h + 10.0;
+    y += row_h + 8.0;
+
+    let shortcuts_btn = DipRect {
+        l: pad,
+        t: y,
+        r: inner_r,
+        b: y + 30.0,
+    };
+    y += 30.0 + 8.0;
 
     let notice_rect = if state.status_notice.is_some() {
         let r = DipRect {
@@ -392,6 +404,7 @@ fn compute_layout(state: &ConfiguratorState) -> PopupLayout {
         startup_switch,
         tray_row,
         tray_switch,
+        shortcuts_btn,
         notice_rect,
         footer_reload,
         footer_calibrate,
@@ -453,6 +466,9 @@ fn hit_test_layout(layout: &PopupLayout, x: f32, y: f32) -> Option<HitTarget> {
     }
     if layout.tray_row.contains(x, y) {
         return Some(HitTarget::ShowTrayToggle);
+    }
+    if layout.shortcuts_btn.contains(x, y) {
+        return Some(HitTarget::AddShortcutsButton);
     }
     if layout.footer_reload.contains(x, y) {
         return Some(HitTarget::FooterReload);
@@ -548,6 +564,7 @@ impl ConfiguratorPopup {
             bridge_while_dragging: false,
             start_with_windows: false,
             show_tray_icon: true,
+            shortcuts_added: false,
             status_notice: None,
         };
         let popup = Self::create_internal(
@@ -1112,6 +1129,62 @@ impl ConfiguratorInner {
                 HitTarget::ShowTrayToggle,
             );
 
+            // Start Menu & Desktop Shortcuts button
+            {
+                let sb_rect = layout.shortcuts_btn;
+                let hov = self.hovered == Some(HitTarget::AddShortcutsButton);
+                let bg = if hov {
+                    hover_b.as_ref()
+                } else {
+                    card_b.as_ref()
+                };
+                if let Some(b) = bg {
+                    dc.FillRoundedRectangle(
+                        &d2d_rrect(sb_rect.l, sb_rect.t, sb_rect.r, sb_rect.b, 6.0),
+                        b,
+                    );
+                }
+                if self.state.shortcuts_added {
+                    if let Ok(ok_br) = make_brush(
+                        dc,
+                        D2D1_COLOR_F {
+                            r: 0.20,
+                            g: 0.83,
+                            b: 0.60,
+                            a: 0.55,
+                        },
+                    ) {
+                        dc.DrawRoundedRectangle(
+                            &d2d_rrect(sb_rect.l, sb_rect.t, sb_rect.r, sb_rect.b, 6.0),
+                            &ok_br,
+                            1.0,
+                            None,
+                        );
+                    }
+                } else if let Some(ref br) = card_br {
+                    dc.DrawRoundedRectangle(
+                        &d2d_rrect(sb_rect.l, sb_rect.t, sb_rect.r, sb_rect.b, 6.0),
+                        br,
+                        1.0,
+                        None,
+                    );
+                }
+                let label = if self.state.shortcuts_added {
+                    "Start Menu & Desktop Shortcuts Added \u{2713}"
+                } else {
+                    "Add Start Menu & Desktop Shortcuts"
+                };
+                if let Some(ref tb) = txt_b {
+                    draw_text_str(
+                        dc,
+                        label,
+                        &self.btn_fmt,
+                        d2d_rect(sb_rect.l, sb_rect.t, sb_rect.r, sb_rect.b),
+                        tb,
+                    );
+                }
+            }
+
             // Optional unobtrusive notice
             if let (Some(nr), Some(ref msg)) = (layout.notice_rect, &self.state.status_notice) {
                 if let Some(ref sb) = sec_b {
@@ -1247,6 +1320,7 @@ unsafe extern "system" fn config_wnd_proc(
                     HitTarget::DragToggle => Some(ConfiguratorEvent::ToggleBridgeWhileDragging),
                     HitTarget::StartupToggle => Some(ConfiguratorEvent::ToggleStartWithWindows),
                     HitTarget::ShowTrayToggle => Some(ConfiguratorEvent::ToggleShowTrayIcon),
+                    HitTarget::AddShortcutsButton => Some(ConfiguratorEvent::AddShortcuts),
                     HitTarget::FooterReload => Some(ConfiguratorEvent::ReloadDeskProfile),
                     HitTarget::FooterDeskFolder => Some(ConfiguratorEvent::OpenDeskFolder),
                     HitTarget::EdgeGapRow | HitTarget::RaycastRow | HitTarget::DeadzoneRow => None,
@@ -1325,6 +1399,7 @@ mod tests {
             bridge_while_dragging: false,
             start_with_windows: false,
             show_tray_icon: true,
+            shortcuts_added: false,
             status_notice: notice.map(|s| s.to_string()),
         }
     }
@@ -1380,6 +1455,7 @@ mod tests {
         assert_eq!(hit_test_layout(&l, mid(l.drag_switch).0, mid(l.drag_switch).1), Some(HitTarget::DragToggle));
         assert_eq!(hit_test_layout(&l, mid(l.startup_switch).0, mid(l.startup_switch).1), Some(HitTarget::StartupToggle));
         assert_eq!(hit_test_layout(&l, mid(l.tray_switch).0, mid(l.tray_switch).1), Some(HitTarget::ShowTrayToggle));
+        assert_eq!(hit_test_layout(&l, mid(l.shortcuts_btn).0, mid(l.shortcuts_btn).1), Some(HitTarget::AddShortcutsButton));
         assert_eq!(hit_test_layout(&l, mid(l.footer_reload).0, mid(l.footer_reload).1), Some(HitTarget::FooterReload));
         assert_eq!(hit_test_layout(&l, mid(l.footer_calibrate).0, mid(l.footer_calibrate).1), Some(HitTarget::FooterCalibrate));
         assert_eq!(hit_test_layout(&l, mid(l.footer_folder).0, mid(l.footer_folder).1), Some(HitTarget::FooterDeskFolder));
