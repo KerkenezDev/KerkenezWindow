@@ -418,15 +418,36 @@ pub(crate) fn write_shortcut(lnk_path: &Path, exe_path: &Path) -> bool {
     }
 }
 
+fn canonical_path_string(p: &str) -> String {
+    let trimmed = p.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(canon) = fs::canonicalize(trimmed) {
+        strip_verbatim_prefix(canon).to_string_lossy().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn shortcut_paths_equal(a: &str, b: &str) -> bool {
+    if paths_roughly_equal(a, b) {
+        return true;
+    }
+    let ca = canonical_path_string(a);
+    let cb = canonical_path_string(b);
+    paths_roughly_equal(&ca, &cb)
+}
+
 fn shortcut_needs_heal(lnk_path: &Path, exe_path: &Path) -> bool {
     let Some((target, work_dir, icon_path, icon_index, args)) = read_shortcut_info(lnk_path) else {
         return true;
     };
     let expected_exe = exe_path.to_string_lossy();
     let expected_dir = install_dir_string(exe_path);
-    !paths_roughly_equal(&target, &expected_exe)
-        || !paths_roughly_equal(&work_dir, &expected_dir)
-        || !paths_roughly_equal(&icon_path, &expected_exe)
+    !shortcut_paths_equal(&target, &expected_exe)
+        || !shortcut_paths_equal(&work_dir, &expected_dir)
+        || !shortcut_paths_equal(&icon_path, &expected_exe)
         || icon_index != 0
         || !args.trim().is_empty()
 }
@@ -932,9 +953,21 @@ mod tests {
         let dt_lnk = canonical_desktop_path(&desktop_dir);
         for lnk in [&sm_lnk, &dt_lnk] {
             let (target, wd, icon, idx, args) = read_shortcut_info(lnk).expect("read shortcut");
-            assert!(paths_roughly_equal(&target, &exe_v1.to_string_lossy()));
-            assert!(paths_roughly_equal(&wd, &exe_v1_dir.to_string_lossy()));
-            assert!(paths_roughly_equal(&icon, &exe_v1.to_string_lossy()));
+            assert!(
+                shortcut_paths_equal(&target, &exe_v1.to_string_lossy()),
+                "target mismatch: {target:?} vs {:?}",
+                exe_v1
+            );
+            assert!(
+                shortcut_paths_equal(&wd, &exe_v1_dir.to_string_lossy()),
+                "wd mismatch: {wd:?} vs {:?}",
+                exe_v1_dir
+            );
+            assert!(
+                shortcut_paths_equal(&icon, &exe_v1.to_string_lossy()),
+                "icon mismatch: {icon:?} vs {:?}",
+                exe_v1
+            );
             assert_eq!(idx, 0);
             assert!(args.trim().is_empty());
         }
@@ -948,9 +981,21 @@ mod tests {
         assert!(heal_existing_shortcuts_in(&programs_dir, &desktop_dir, &exe_v2));
         for lnk in [&sm_lnk, &dt_lnk] {
             let (target, wd, icon, idx, args) = read_shortcut_info(lnk).expect("read healed lnk");
-            assert!(paths_roughly_equal(&target, &exe_v2.to_string_lossy()));
-            assert!(paths_roughly_equal(&wd, &exe_v2_dir.to_string_lossy()));
-            assert!(paths_roughly_equal(&icon, &exe_v2.to_string_lossy()));
+            assert!(
+                shortcut_paths_equal(&target, &exe_v2.to_string_lossy()),
+                "healed target mismatch: {target:?} vs {:?}",
+                exe_v2
+            );
+            assert!(
+                shortcut_paths_equal(&wd, &exe_v2_dir.to_string_lossy()),
+                "healed wd mismatch: {wd:?} vs {:?}",
+                exe_v2_dir
+            );
+            assert!(
+                shortcut_paths_equal(&icon, &exe_v2.to_string_lossy()),
+                "healed icon mismatch: {icon:?} vs {:?}",
+                exe_v2
+            );
             assert_eq!(idx, 0);
             assert!(args.trim().is_empty());
         }
@@ -961,7 +1006,7 @@ mod tests {
         assert!(sm_lnk.is_file());
         assert!(!dt_lnk.is_file());
         let (target, _, _, _, _) = read_shortcut_info(&sm_lnk).expect("read sm v3");
-        assert!(paths_roughly_equal(&target, &exe_v3.to_string_lossy()));
+        assert!(shortcut_paths_equal(&target, &exe_v3.to_string_lossy()));
 
         // 5. Legacy top-level shortcut migration + sibling preservation on uninstall.
         let legacy_sm = programs_dir.join("KerkenezWindow.lnk");
@@ -977,7 +1022,7 @@ mod tests {
         assert!(sm_lnk.is_file());
         assert!(dt_lnk.is_file());
         let (dt_target, _, _, _, _) = read_shortcut_info(&dt_lnk).expect("read migrated dt");
-        assert!(paths_roughly_equal(&dt_target, &exe_v3.to_string_lossy()));
+        assert!(shortcut_paths_equal(&dt_target, &exe_v3.to_string_lossy()));
 
         // Uninstall into isolated test registry subkeys preserves sibling & non-empty folder.
         let uninst_key = unique_reg_subkey("uninst_full");
