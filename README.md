@@ -26,8 +26,8 @@ KerkenezWindow lets you combine independent application windows into a single un
   - Launching `KerkenezWindow.exe` directly (or left-clicking the tray icon, or right-click → **Configure...**) opens a compact theme-aware DirectComposition popup (`320 px` DIP) anchored to the active monitor work area:
     - Live **Desk Profile status card** with a subtle **`Quit`** button and inline **Calibrate in KerkenezDesk** link when missing or mismatched.
     - Primary **3D Cursor Bridge** toggle switch.
-    - Focused controls: **Edge gap tolerance** (`− / +` + wheel, `10–250 mm`), **Air gap jump** (`− / +` + wheel, `10–60°` + toggle), **Corner deadzone** (`− / +` + wheel, `0–80 px`), **Pause in fullscreen apps**, **Allow while dragging windows**, **Start with Windows** (`HKCU\...\Run` launched silently with `--noconfigurator`, auto-retargeted if the exe moves), **Show system tray icon**, and **Add Start Menu & Desktop Shortcuts**.
-    - Automatically registers and auto-heals Windows integration on launch: `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\KerkenezWindow`, per-user `.kwindow` file association, `HKCU\...\Run` startup path (when enabled), and existing Start Menu (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Kerkenez\Kerkenez Window.lnk`) / Desktop shortcuts (never recreating shortcuts you deleted).
+    - Focused controls: **Edge gap tolerance** (`− / +` + wheel, `10–250 mm`), **Air gap jump** (`− / +` + wheel, `10–60°` + toggle), **Corner deadzone** (`− / +` + wheel, `0–80 px`), **Pause in fullscreen apps**, **Allow while dragging windows**, **Start with Windows** (creates a Windows Task Scheduler logon task with `RunLevel=HighestAvailable` via one-time UAC so elevated instances launch silently at logon without repeated prompts), **Show system tray icon**, and **Add Start Menu & Desktop Shortcuts**.
+    - Automatically registers and auto-heals Windows integration on launch (without triggering UAC prompts): `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\KerkenezWindow` for elevated machine-wide `C:\Program Files\Kerkenez\KerkenezWindow\` installs (falling back cleanly to `HKCU` for per-user runs and cleaning up stale entries on migration), Task Scheduler logon task (auto-upgrading legacy `HKCU\...\Run` entries when running elevated), per-user `.kwindow` file association, and existing Start Menu (`Programs\Kerkenez\Kerkenez Window.lnk`) / Desktop shortcuts (including Common Start Menu / Public Desktop when elevated, never recreating shortcuts you deleted).
     - Footer actions: **Reload**, **Calibrate...**, **Desk Folder**, plus the emergency keyboard kill-switch hint (**`Rescue: Ctrl+Alt+Shift+M`**).
   - Settings persist atomically to `%LOCALAPPDATA%\KerkenezWindow\config.json` (`<name>.<pid>.tmp` → `sync_all()` → rename).
 - **3D Cursor Bridge (`KerkenezDesk` `desk.v1.json` Integration)**
@@ -94,7 +94,8 @@ Launch `KerkenezWindow.exe` to run the background tray app, drag-to-fuse listene
 # Run non-interactive initialization & round-trip self-test
 .\target\release\KerkenezWindow.exe --self-test
 
-# Remove shortcuts, startup entry, .kwindow association, and Uninstall registry entry
+# Remove scheduled startup task, shortcuts (per-user & common), startup entry,
+# .kwindow association, and Uninstall registry entry (HKLM and/or HKCU)
 # (keeps settings, saved workspaces, and the executable)
 .\target\release\KerkenezWindow.exe --uninstall
 .\target\release\KerkenezWindow.exe --uninstall --quiet

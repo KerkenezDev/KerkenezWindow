@@ -16,8 +16,8 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPEN_CREATE_OPTIONS, REG_SZ,
-    REG_VALUE_TYPE,
+    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WOW64_64KEY, KEY_WRITE,
+    REG_OPEN_CREATE_OPTIONS, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -119,16 +119,16 @@ fn to_reg_sz_bytes(s: &str) -> Vec<u8> {
     bytes
 }
 
-pub(crate) fn read_hkcu_sz(subkey: &str, value_name: Option<&str>) -> Option<String> {
+pub(crate) fn read_reg_sz(root: HKEY, subkey: &str, value_name: Option<&str>) -> Option<String> {
     unsafe {
         let sub_w = to_wide_null(subkey);
         let val_w = value_name.map(to_wide_null);
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(
-            HKEY_CURRENT_USER,
+            root,
             PCWSTR(sub_w.as_ptr()),
             Some(0),
-            KEY_READ,
+            KEY_READ | KEY_WOW64_64KEY,
             &mut hkey,
         )
         .is_err()
@@ -168,18 +168,23 @@ pub(crate) fn read_hkcu_sz(subkey: &str, value_name: Option<&str>) -> Option<Str
     }
 }
 
-pub(crate) fn write_hkcu_sz(subkey: &str, value_name: Option<&str>, data: &str) -> bool {
+pub(crate) fn write_reg_sz(
+    root: HKEY,
+    subkey: &str,
+    value_name: Option<&str>,
+    data: &str,
+) -> bool {
     unsafe {
         let sub_w = to_wide_null(subkey);
         let val_w = value_name.map(to_wide_null);
         let mut hkey = HKEY::default();
         let res = RegCreateKeyExW(
-            HKEY_CURRENT_USER,
+            root,
             PCWSTR(sub_w.as_ptr()),
             None,
             PCWSTR::null(),
             REG_OPEN_CREATE_OPTIONS(0),
-            KEY_WRITE,
+            KEY_WRITE | KEY_WOW64_64KEY,
             None,
             &mut hkey,
             None,
@@ -196,6 +201,41 @@ pub(crate) fn write_hkcu_sz(subkey: &str, value_name: Option<&str>, data: &str) 
         let _ = RegCloseKey(hkey);
         ok
     }
+}
+
+pub(crate) fn reg_key_exists(root: HKEY, subkey: &str) -> bool {
+    unsafe {
+        let sub_w = to_wide_null(subkey);
+        let mut hkey = HKEY::default();
+        let ok = RegOpenKeyExW(
+            root,
+            PCWSTR(sub_w.as_ptr()),
+            Some(0),
+            KEY_READ | KEY_WOW64_64KEY,
+            &mut hkey,
+        )
+        .is_ok();
+        if ok {
+            let _ = RegCloseKey(hkey);
+        }
+        ok
+    }
+}
+
+pub(crate) fn delete_reg_tree(root: HKEY, subkey: &str) -> bool {
+    unsafe {
+        let sub_w = to_wide_null(subkey);
+        let res = RegDeleteTreeW(root, PCWSTR(sub_w.as_ptr()));
+        res.is_ok() || res == ERROR_FILE_NOT_FOUND
+    }
+}
+
+pub(crate) fn read_hkcu_sz(subkey: &str, value_name: Option<&str>) -> Option<String> {
+    read_reg_sz(HKEY_CURRENT_USER, subkey, value_name)
+}
+
+pub(crate) fn write_hkcu_sz(subkey: &str, value_name: Option<&str>, data: &str) -> bool {
+    write_reg_sz(HKEY_CURRENT_USER, subkey, value_name, data)
 }
 
 /// Registers per-user `.kwindow` file association under `HKCU\Software\Classes`
@@ -364,15 +404,23 @@ pub fn remove_kwindow_file_association() -> bool {
     all_ok
 }
 
-pub fn request_running_instance_exit() -> bool {
+pub fn running_instance_controller_hwnd() -> Option<HWND> {
     unsafe {
         let cls_w = to_wide_null(CTRL_CLASS);
-        let Ok(ctrl_hwnd) = FindWindowW(PCWSTR(cls_w.as_ptr()), None) else {
+        let hwnd = FindWindowW(PCWSTR(cls_w.as_ptr()), None).ok()?;
+        if hwnd.0.is_null() {
+            None
+        } else {
+            Some(hwnd)
+        }
+    }
+}
+
+pub fn request_running_instance_exit() -> bool {
+    unsafe {
+        let Some(ctrl_hwnd) = running_instance_controller_hwnd() else {
             return true;
         };
-        if ctrl_hwnd.0.is_null() {
-            return true;
-        }
         let _ = PostMessageW(Some(ctrl_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         for _ in 0..30 {
             if !IsWindow(Some(ctrl_hwnd)).as_bool() {
@@ -417,6 +465,7 @@ fn is_run_entry_enabled_in(subkey: &str, value_name: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(test)]
 fn set_run_entry_in(subkey: &str, value_name: &str, enabled: bool, cmd_line: &str) -> bool {
     if enabled {
         write_hkcu_sz(subkey, Some(value_name), cmd_line)
@@ -434,19 +483,12 @@ fn refresh_run_entry_if_enabled_in(subkey: &str, value_name: &str, cmd_line: &st
     true
 }
 
-pub fn is_start_with_windows_enabled() -> bool {
+pub fn is_legacy_run_entry_enabled() -> bool {
     is_run_entry_enabled_in(RUN_REG_SUBKEY, RUN_VALUE_NAME)
 }
 
-pub fn set_start_with_windows(enabled: bool) -> bool {
-    if enabled {
-        let Some(cmd) = autostart_command_line() else {
-            return false;
-        };
-        set_run_entry_in(RUN_REG_SUBKEY, RUN_VALUE_NAME, true, &cmd)
-    } else {
-        set_run_entry_in(RUN_REG_SUBKEY, RUN_VALUE_NAME, false, "")
-    }
+pub fn remove_legacy_run_entry() -> bool {
+    delete_hkcu_value(RUN_REG_SUBKEY, RUN_VALUE_NAME)
 }
 
 pub fn refresh_start_with_windows_path_if_enabled() {

@@ -17,7 +17,8 @@ use crate::desk::transition::{self_test_transitions, TransitionParams};
 use crate::desk::{enumerate_live_displays, DeskManager, DeskStatus};
 use crate::group::manager::GroupManager;
 use crate::sys::app_integration::{
-    heal_all_install_locations_on_launch, parse_uninstall_args, run_uninstall_command,
+    heal_all_install_locations_on_launch, parse_helper_cli_args, parse_uninstall_args,
+    run_helper_cli_action, run_uninstall_command,
 };
 use crate::sys::elevation::enumerate_eligible_windows;
 use crate::sys::recovery::{
@@ -34,7 +35,9 @@ use crate::ui::group_frame::GroupFrameWindow;
 use crate::ui::limit_border::LimitBorderOverlay;
 use crate::ui::snap_bar::SnapBarController;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HWND,
+};
 use windows::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
 };
@@ -368,6 +371,10 @@ fn main() {
     }
 
     let args_os: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(action) = parse_helper_cli_args(&args_os) {
+        let code = run_helper_cli_action(action);
+        std::process::exit(code);
+    }
     if let Some(quiet) = parse_uninstall_args(&args_os) {
         let code = run_uninstall_command(quiet);
         std::process::exit(code);
@@ -379,14 +386,20 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
-    // Single-instance check
+    // Single-instance check (also handles ERROR_ACCESS_DENIED when an elevated instance owns the mutex)
     let mutex_handle = unsafe {
         let name: Vec<u16> = "Local\\KerkenezWindow_SingleInstance_v1"
             .encode_utf16()
             .chain(Some(0))
             .collect();
-        let h = CreateMutexW(None, true, PCWSTR(name.as_ptr())).ok();
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        let create_res = CreateMutexW(None, true, PCWSTR(name.as_ptr()));
+        let last_err = GetLastError();
+        let already_running = match &create_res {
+            Ok(_) => last_err == ERROR_ALREADY_EXISTS,
+            Err(e) => e.code() == ERROR_ACCESS_DENIED.to_hresult(),
+        };
+        let h = create_res.ok();
+        if already_running {
             if let Some(ref p) = open_path {
                 let _ = forward_open_workspace_to_running_instance(p);
             } else if !no_configurator {

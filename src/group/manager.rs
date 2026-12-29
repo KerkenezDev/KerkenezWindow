@@ -26,12 +26,15 @@ use crate::sys::window_ops::{
     get_extended_frame_insets, hide_panes_for_minimize, is_restacking,
     query_window_min_visible_size, reposition_panes, restack_group_zorder, show_panes_on_restore,
 };
-use crate::sys::app_integration::{add_start_menu_and_desktop_shortcuts, shortcuts_status};
+use crate::sys::app_integration::{
+    add_start_menu_and_desktop_shortcuts, is_start_with_windows_enabled,
+    set_start_with_windows_elevated, shortcuts_status, StartupChangeResult,
+};
 use crate::sys::workspace_os::{
     capture_explorer_folder_path, capture_pane_spec, ensure_kwindow_file_association,
-    get_window_aumid, is_start_with_windows_enabled, launch_saved_pane, open_folder_in_explorer,
-    paths_roughly_equal, set_start_with_windows, show_save_workspace_dialog, LaunchHandle,
-    COPYDATA_OPEN_WORKSPACE, WM_KERKENEZ_SHOW_CONFIGURATOR,
+    get_window_aumid, launch_saved_pane, open_folder_in_explorer, paths_roughly_equal,
+    show_save_workspace_dialog, LaunchHandle, COPYDATA_OPEN_WORKSPACE,
+    WM_KERKENEZ_SHOW_CONFIGURATOR,
 };
 use crate::ui::configurator::{
     drain_configurator_events, set_configurator_controller_hwnd, ConfiguratorEvent,
@@ -73,10 +76,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, KillTimer, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SetTimer, SetWindowLongPtrW, ShowWindow,
-    EVENT_OBJECT_DESTROY, EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA, SW_MAXIMIZE,
+    ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, KillTimer,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer, SetWindowLongPtrW, ShowWindow,
+    EVENT_OBJECT_DESTROY, EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA, MSGFLT_ALLOW, SW_MAXIMIZE,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_COPYDATA, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ENDSESSION, WM_POWERBROADCAST,
     WM_QUERYENDSESSION, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
@@ -378,6 +381,7 @@ pub struct GroupManager {
     active_configurator: Option<ConfiguratorPopup>,
     last_configurator_dismissed: Option<Instant>,
     configurator_notice: Option<String>,
+    start_with_windows_cached: bool,
     tray: Option<TrayIcon>,
     desk: DeskManager,
     cursor_bridge: CursorBridgeController,
@@ -423,8 +427,19 @@ impl GroupManager {
                 None,
             )?;
 
+            // Allow non-elevated Explorer / secondary launches to open workspaces or show configurator
+            // even when this instance runs elevated. Do not allow WM_CLOSE from lower integrity.
+            let _ = ChangeWindowMessageFilterEx(
+                ctrl_hwnd,
+                WM_KERKENEZ_SHOW_CONFIGURATOR,
+                MSGFLT_ALLOW,
+                None,
+            );
+            let _ = ChangeWindowMessageFilterEx(ctrl_hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
+
             let config = AppConfig::load();
             let theme = read_system_theme();
+            let start_with_windows_cached = is_start_with_windows_enabled();
 
             set_ui_controller_hwnd(ctrl_hwnd);
             set_assist_controller_hwnd(ctrl_hwnd);
@@ -489,6 +504,7 @@ impl GroupManager {
                 active_configurator: None,
                 last_configurator_dismissed: None,
                 configurator_notice: None,
+                start_with_windows_cached,
                 tray,
                 desk,
                 cursor_bridge,
@@ -2410,7 +2426,7 @@ impl GroupManager {
             corner_deadzone_px: cb.corner_deadzone_px,
             pause_in_fullscreen: cb.pause_in_fullscreen,
             bridge_while_dragging: cb.bridge_while_dragging,
-            start_with_windows: is_start_with_windows_enabled(),
+            start_with_windows: self.start_with_windows_cached,
             show_tray_icon: self.config.show_tray_icon,
             shortcuts_added: shortcuts_status().both_exist(),
             status_notice: self.configurator_notice.clone(),
@@ -2451,6 +2467,7 @@ impl GroupManager {
         unsafe {
             let _ = GetCursorPos(&mut pt);
         }
+        self.start_with_windows_cached = is_start_with_windows_enabled();
         let state = self.build_configurator_state();
         match ConfiguratorPopup::show(ctx, pt, self.theme, state) {
             Ok(popup) => {
@@ -2597,13 +2614,23 @@ impl GroupManager {
                     self.persist_bridge_config();
                 }
                 ConfiguratorEvent::ToggleStartWithWindows => {
-                    let next = !is_start_with_windows_enabled();
-                    if !set_start_with_windows(next) {
-                        self.configurator_notice =
-                            Some("Failed to update startup entry".to_string());
-                    } else {
-                        self.configurator_notice = None;
-                    }
+                    let next = !self.start_with_windows_cached;
+                    let result = set_start_with_windows_elevated(next);
+                    self.start_with_windows_cached = is_start_with_windows_enabled();
+                    self.configurator_notice = match result {
+                        StartupChangeResult::EnabledTask => {
+                            Some("Elevated logon task enabled".to_string())
+                        }
+                        StartupChangeResult::Disabled => {
+                            Some("Start with Windows disabled".to_string())
+                        }
+                        StartupChangeResult::Cancelled => {
+                            Some("Administrator approval cancelled".to_string())
+                        }
+                        StartupChangeResult::Failed => {
+                            Some("Failed to update startup task".to_string())
+                        }
+                    };
                     self.refresh_open_configurator();
                 }
                 ConfiguratorEvent::ToggleShowTrayIcon => {

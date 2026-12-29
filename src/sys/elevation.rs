@@ -4,8 +4,9 @@ use windows::core::{BOOL, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Security::{
-    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
-    TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
+    TokenElevation, TokenIntegrityLevel, TokenUser, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL,
+    TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
@@ -77,6 +78,89 @@ unsafe fn read_token_integrity_rid(token: HANDLE) -> Option<u32> {
         return None;
     }
     Some(*sub_auth)
+}
+
+/// Returns `true` if the current process token is elevated (Administrator).
+pub fn is_process_elevated() -> bool {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return own_integrity_rid() >= 0x3000;
+        }
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        if ok {
+            elev.TokenIsElevated != 0
+        } else {
+            own_integrity_rid() >= 0x3000
+        }
+    }
+}
+
+/// Returns the current process token's user SID formatted as `S-1-...`.
+pub fn current_user_sid_string() -> Option<String> {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return None;
+        }
+        let mut len = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
+        if len == 0 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            len,
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        if !ok {
+            return None;
+        }
+        let tu = &*(buf.as_ptr() as *const TOKEN_USER);
+        let sid = tu.User.Sid;
+        if sid.0.is_null() {
+            return None;
+        }
+        let auth_ptr = GetSidIdentifierAuthority(sid);
+        let count_ptr = GetSidSubAuthorityCount(sid);
+        if auth_ptr.is_null() || count_ptr.is_null() {
+            return None;
+        }
+        let val = (*auth_ptr).Value;
+        let auth: u64 = ((val[0] as u64) << 40)
+            | ((val[1] as u64) << 32)
+            | ((val[2] as u64) << 24)
+            | ((val[3] as u64) << 16)
+            | ((val[4] as u64) << 8)
+            | (val[5] as u64);
+        let count = *count_ptr as u32;
+        let mut s = format!("S-1-{auth}");
+        for i in 0..count {
+            let sub = GetSidSubAuthority(sid, i);
+            if sub.is_null() {
+                return None;
+            }
+            s.push('-');
+            s.push_str(&(*sub).to_string());
+        }
+        Some(s)
+    }
 }
 
 /// Returns `true` if `KerkenezWindow` has sufficient UIPI integrity level to control `hwnd`.
@@ -282,4 +366,33 @@ pub fn enumerate_eligible_windows(exclude: &[HWND]) -> Vec<WindowCandidate> {
         let _ = EnumWindows(Some(enum_proc), LPARAM((&mut ctx as *mut EnumCtx<'_>) as isize));
     }
     ctx.out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_user_sid_string_formats_valid_windows_sid() {
+        let sid = current_user_sid_string().expect("current user SID should resolve");
+        assert!(
+            sid.starts_with("S-1-"),
+            "unexpected SID prefix: {sid}"
+        );
+        let parts: Vec<&str> = sid.split('-').collect();
+        assert!(
+            parts.len() >= 4,
+            "SID should have authority and sub-authorities: {sid}"
+        );
+        for p in &parts[1..] {
+            assert!(p.parse::<u64>().is_ok(), "non-numeric SID segment: {p} in {sid}");
+        }
+    }
+
+    #[test]
+    fn is_process_elevated_matches_integrity_level() {
+        let elevated = is_process_elevated();
+        let high_il = own_integrity_rid() >= 0x3000;
+        assert_eq!(elevated, high_il);
+    }
 }
